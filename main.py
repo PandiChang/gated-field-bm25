@@ -22,11 +22,12 @@ Pipeline (per retrieve):
 Two run modes:
   * stdio mode (default): line-framed JSON-RPC 2.0 memeval adapter
     (describe / reset / ingest / ready / retrieve / dump / close).
-  * file mode: if /input exists (make.fun sandbox) or argv gives
-    <input_dir> <output_dir>, read case JSON, write response JSON.
-    NOTE: the exact per-case file format of the competition kit was not
-    yet confirmed when this was written; the reader accepts the shapes
-    documented in README.md and must be re-checked against the kit.
+  * file mode (make.fun program/v1): if MAKEFUN_INPUT_DIR is set, or
+    /input exists, or argv gives <input_dir> <output_dir>, read each
+    <case>.in ({"events": [...], "request": {...}}) and write the
+    matching <case>.out: a bare JSON array of the ranked evidence
+    event ids (the typed pipeline's relevantBeliefs, so maxBeliefs
+    eviction by pinned facts is reflected). See README.md.
 """
 
 import json
