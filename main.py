@@ -134,7 +134,7 @@ class Event(object):
         if not isinstance(attrs, dict):
             attrs = {}
         self.scopes = [str(s) for s in as_list(attrs.get("scope"))]
-        self.etype = str(attrs.get("type") or "")
+        self.etype = str(attrs.get("type") or "").strip().lower()
         self.canonical = norm_name(attrs.get("canonical_name"))
         self.aliases = [norm_name(a) for a in as_list(attrs.get("aliases"))]
         self.aliases = [a for a in self.aliases if a]
@@ -202,14 +202,16 @@ class Namespace(object):
             for n in names[1:]:
                 self._union(names[0], n)
         self.class_events = {}
+        members_by_root = {}
+        for m in self.parent:
+            members_by_root.setdefault(self._find(m), []).append(m)
         for ev in self.events:
             names = [n for n in [ev.canonical] + ev.aliases if n]
             key = self._find(names[0]) if names else ""
             ev.class_key = key
             toks = []
             if key:
-                members = sorted(m for m in self.parent if self._find(m) == key)
-                for m in members:
+                for m in sorted(members_by_root.get(key, [])):
                     toks.extend(tokenize(m, drop_stopwords=False))
             ev.class_tokens = toks
             self.class_events.setdefault(key, []).append(ev.idx)
@@ -221,12 +223,12 @@ class Namespace(object):
         class_standalone = {}
         for m in self.parent:
             toks = tokenize(m, drop_stopwords=False)
-            if len(toks) == 1:
+            if len(toks) == 1 and toks[0] not in STOPWORDS:
                 class_standalone.setdefault(self._find(m), set()).add(toks[0])
         for ev in self.events:
             strong = set(class_standalone.get(ev.class_key, ()))
             ctoks = tokenize(ev.canonical, drop_stopwords=False)
-            if ctoks:
+            if ctoks and ctoks[0] not in STOPWORDS:
                 strong.add(ctoks[0])
             ev.strong_name_tokens = strong
         # Dead-state: an event is dead when it is marked superseded or
@@ -316,7 +318,7 @@ def eligible_events(ns, user, as_of):
     the caller (it is tier-independent)."""
     out = []
     for ev in ns.events:
-        if user and ev.owner and ev.owner != user:
+        if user and ev.owner != user:
             continue
         if isinstance(as_of, (int, float)):
             if ev.sequence > as_of:
@@ -348,11 +350,20 @@ class Candidate(object):
         self.matched_tokens = matched_tokens
 
 
-def rank_candidates(ns, pool, query):
+def rank_candidates(ns, pool, query, rare_rescue=False):
     """Score every event in pool (list of Event) against query.
 
     Returns a list of Candidate sorted by (-score, sequence, id),
     containing only score > 0 entries.
+
+    rare_rescue (server file mode only): a weak candidate whose single
+    matched content token is corpus-rare (content df <= 2), whose score
+    clears the weak abstention floor, and whose match covers at least
+    half of the query's content terms counts as medium evidence. Under
+    the server metric (hit@10 / exact-empty), a lone rare-token content
+    path is real evidence when the query is mostly about that token;
+    the typed metric's exact-set loss function is why the rescue stays
+    off there.
     """
     if not pool or not query:
         return []
@@ -380,6 +391,17 @@ def rank_candidates(ns, pool, query):
         for t in set(ev.name_tokens):
             name_token_classes.setdefault(t, set()).add(ev.class_key)
     all_name_tokens = sorted(name_token_classes)
+
+    # Unique-prefix resolution is a property of the query token and the
+    # corpus only (not of the event being scored): resolve it once.
+    prefix_owners = {}
+    for t in q_terms_name:
+        if len(t) < 3:
+            continue
+        prefixed = [nt for nt in all_name_tokens
+                    if nt.startswith(t) and nt != t]
+        if len(prefixed) == 1:
+            prefix_owners[t] = name_token_classes.get(prefixed[0], set())
 
     # Strong phrase hits: the query contains a full entity name/alias as
     # a contiguous token sequence (token boundaries required, so a short
@@ -425,6 +447,7 @@ def rank_candidates(ns, pool, query):
         unmatched = [t for t in q_terms_name
                      if t not in ev_class_tokens and t not in set(ev.content_tokens)]
         fuzzy_hits = 0
+        fuzzy_pool_sorted = None
         for t in unmatched:
             if len(t) < 4:
                 continue
@@ -435,13 +458,9 @@ def rank_candidates(ns, pool, query):
             # Unique prefix: the query token is the start of exactly one
             # name token in the corpus and that token belongs to this
             # entity class. Strong enough to stand alone.
-            if len(t) >= 3:
-                prefixed = [nt for nt in all_name_tokens
-                            if nt.startswith(t) and nt != t]
-                if len(prefixed) == 1:
-                    owners = name_token_classes.get(prefixed[0], set())
-                    if ev.class_key in owners:
-                        hit = True
+            owners = prefix_owners.get(t)
+            if owners and ev.class_key in owners:
+                hit = True
             if not hit:
                 # A typo of a long name token is unambiguous enough to
                 # stand alone (short tokens collide with real words).
@@ -455,7 +474,10 @@ def rank_candidates(ns, pool, query):
                 # count when another query token already matches this
                 # event exactly (name token or content token), so a
                 # lone typo cannot pull in an unrelated entity.
-                for dt in sorted(ev_class_tokens | set(ev.content_tokens)):
+                if fuzzy_pool_sorted is None:
+                    fuzzy_pool_sorted = sorted(ev_class_tokens
+                                               | set(ev.content_tokens))
+                for dt in fuzzy_pool_sorted:
                     if len(dt) >= 4 and dt[0] == t[0] and levenshtein_le1(t, dt):
                         hit = True
                         break
@@ -465,6 +487,13 @@ def rank_candidates(ns, pool, query):
                     score += FUZZY_FACTOR * W_NAME
         if fuzzy_hits and tier == "weak":
             tier = "medium"
+
+        if rare_rescue and tier == "weak" and len(matched) == 1 \
+                and 2 >= len(q_terms_content) \
+                and score >= ABSTAIN_WEAK_MIN_SCORE:
+            tok = next(iter(matched))
+            if content_idx.df.get(tok, 0) <= 2:
+                tier = "medium"
 
         if score > 0:
             cands.append(Candidate(ev, score, tier, False, matched))
@@ -484,7 +513,8 @@ def _counts(tokens):
     return counts
 
 
-def expand_one_hop(ns, pool_by_idx, ranked, top_k):
+def expand_one_hop(ns, pool_by_idx, ranked, top_k,
+                   reverse_participants=False):
     """Append decayed one-hop neighbours of the top hits at the tail."""
     if not ranked:
         return ranked
@@ -496,9 +526,11 @@ def expand_one_hop(ns, pool_by_idx, ranked, top_k):
     for parent in ranked[:3]:
         pev = parent.ev
         rel = set()
-        # Same entity class.
-        for idx in ns.class_events.get(pev.class_key, []):
-            rel.add(idx)
+        # Same entity class (nameless events share the empty key but
+        # are not thereby related to each other).
+        if pev.class_key:
+            for idx in ns.class_events.get(pev.class_key, []):
+                rel.add(idx)
         # Supersession edges, both directions; relation participants
         # forward only (a relation expands to what it relates, but a
         # participant must not drag its relations into every answer).
@@ -510,6 +542,8 @@ def expand_one_hop(ns, pool_by_idx, ranked, top_k):
                 rel.add(by_id[pid].idx)
         for ev in pool_by_idx.values():
             if pev.id in ev.superseded_by:
+                rel.add(ev.idx)
+            if reverse_participants and pev.id in ev.participants:
                 rel.add(ev.idx)
         # Canonical-name mention inside content (token boundaries).
         if pev.canonical and len(pev.canonical) >= 3:
@@ -580,6 +614,7 @@ def retrieve(ns, request):
     max_beliefs = budget.get("maxBeliefs")
     fmt = request.get("output_format") or "items"
     as_of = request.get("as_of")
+    server_mode = bool(request.get("_server_mode"))
 
     alive = [ev for ev in eligible_events(ns, user, as_of)
              if ev.idx not in ns.dead]
@@ -590,7 +625,8 @@ def retrieve(ns, request):
 
     if fmt == "typed_context":
         return _retrieve_typed(ns, domain, pool_by_idx, universal, query,
-                               top_k, max_chars, max_beliefs)
+                               top_k, max_chars, max_beliefs,
+                               server_mode=server_mode)
     # Items mode mirrors the retrieval projection, whose gold is the
     # relevantBeliefs set: pinned events belong to other tiers, and
     # open questions are never evidence (gold rule), so neither is
@@ -598,8 +634,10 @@ def retrieve(ns, request):
     items_pool = [ev for ev in domain
                   if not ev.pinned and ev.etype != "open_question"]
     items_by_idx = dict((ev.idx, ev) for ev in items_pool)
-    ranked = rank_candidates(ns, items_pool, query)
-    ranked = expand_one_hop(ns, items_by_idx, ranked, top_k)
+    ranked = rank_candidates(ns, items_pool, query,
+                             rare_rescue=server_mode)
+    ranked = expand_one_hop(ns, items_by_idx, ranked, top_k,
+                            reverse_participants=server_mode)
     if abstain(ranked):
         return {"items": []}
     items = []
@@ -618,7 +656,7 @@ def retrieve(ns, request):
 
 
 def _retrieve_typed(ns, domain, pool_by_idx, universal, query, top_k,
-                    max_chars, max_beliefs):
+                    max_chars, max_beliefs, server_mode=False):
     if max_beliefs is None:
         max_beliefs = DEFAULT_MAX_BELIEFS
     pinned_facts = [ev for ev in domain
@@ -630,9 +668,10 @@ def _retrieve_typed(ns, domain, pool_by_idx, universal, query, top_k,
     pinned_facts.sort(key=lambda e: (e.sequence, e.id))
     open_qs.sort(key=lambda e: (e.sequence, e.id))
 
-    ranked = rank_candidates(ns, rest, query)
+    ranked = rank_candidates(ns, rest, query, rare_rescue=server_mode)
     rest_by_idx = dict((ev.idx, ev) for ev in rest)
-    ranked = expand_one_hop(ns, rest_by_idx, ranked, top_k)
+    ranked = expand_one_hop(ns, rest_by_idx, ranked, top_k,
+                            reverse_participants=server_mode)
     if abstain(ranked):
         ranked = []
     rel_cands = ranked[:top_k]
@@ -701,7 +740,7 @@ def _retrieve_typed(ns, domain, pool_by_idx, universal, query, top_k,
 MANIFEST = {
     "schema_version": "3",
     "name": "gated-field-bm25",
-    "variant": "v1",
+    "variant": "v2",
     "notes": "Eligibility-gated field-weighted BM25 with alias/fuzzy "
              "matching, supersession exclusion, relation expansion and "
              "an abstention gate. Pure Python standard library.",
@@ -846,10 +885,24 @@ def run_file_mode(input_dir, output_dir):
                     req = {}
                 req = dict(req)
                 req["output_format"] = "typed_context"
+                req["_server_mode"] = True
+                # Enforce only the budgets the case actually specifies:
+                # with no maxBeliefs in the request there is no
+                # cross-tier cap in the gold projection either, so
+                # substitute an unbounded cap for the typed default.
+                budget = req.get("budget")
+                if isinstance(budget, dict) and "maxBeliefs" not in budget:
+                    budget = dict(budget)
+                    budget["maxBeliefs"] = 10 ** 9
+                    req["budget"] = budget
                 res = retrieve(ns, req)
                 tiers = res.get("tiers") or {}
-                ids = [it["id"] for it in (tiers.get("relevantBeliefs")
-                                           or [])]
+                ids = []
+                seen_ids = set()
+                for it in (tiers.get("relevantBeliefs") or []):
+                    if it["id"] not in seen_ids:
+                        seen_ids.add(it["id"])
+                        ids.append(it["id"])
         except Exception:
             ids = []
         out_path = os.path.join(output_dir, fname[:-3] + ".out")

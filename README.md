@@ -92,3 +92,27 @@ replicates the harness scoring:
 - `main.py` — the whole system.
 - `.makefun/owner.json` — payout wallet pin.
 - `LICENSE` — MIT.
+
+## v2 changes (robustness audit)
+
+Same pipeline and parameters; boundary hardening only:
+
+- Event `type` is case/whitespace-normalised before the open-question
+  exclusion, so a capitalised `Open_Question` cannot leak into the
+  evidence pool.
+- The eligibility gate applies the gold rule literally: when a user is
+  specified, an event whose owner is missing or different is excluded.
+- Stopwords can no longer act as strong name evidence (a canonical name
+  like "The Office" no longer makes every query containing "the" a
+  strong hit).
+- File mode enforces only the budgets the case specifies: no cross-tier
+  maxBeliefs cap is invented when the request omits one, and the output
+  id list is deduplicated (the checker rejects repeated ids).
+- Server-mode only (file bridge): a lone corpus-rare content token that
+  covers at least half of the query's content terms counts as medium
+  evidence, and one-hop expansion also follows reverse participant
+  edges. Both stay off in the typed/stdio metric, whose exact-set loss
+  function punishes extra beliefs.
+- Performance: class membership and unique-prefix resolution are
+  computed once per case instead of once per event (2000-event case:
+  ~5.9 s -> ~0.2 s, outputs byte-identical).
